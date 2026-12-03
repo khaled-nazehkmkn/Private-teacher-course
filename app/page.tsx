@@ -2064,6 +2064,8 @@ export default function TeacherAppPage() {
               onToggleResultsRelease={handleToggleResultsRelease}
               onUpdateExamLanguage={handleUpdateExamLanguage}
               onUpdateExamQuestionMarks={handleUpdateExamQuestionMarks}
+              onUpdateQuestion={handleUpdateQuestion}
+              onUploadImage={handleUploadImage}
               onDeleteExam={handleDeleteExam}
               onRepublishExam={handleRepublishExam}
               onFetchExamSubmissions={handleFetchExamSubmissions}

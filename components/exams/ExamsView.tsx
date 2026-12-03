@@ -34,11 +34,14 @@ import {
   Globe,
   ListChecks,
   Save,
+  Upload,
+  X,
 } from 'lucide-react'
 import { Modal } from '@/components/ui/modal'
 import { DateTimePicker } from '@/components/ui/datetime-picker'
 import { QRCodeModal } from '@/components/QRCodeModal'
 import { buildWhatsAppLink, formatExamResultMessage } from '@/lib/whatsapp'
+import { compressImage } from '@/lib/image-compress'
 import { MathRenderer, cleanGeminiArtifacts, extractLessonFromTopic } from '@/components/ui/math-renderer'
 import {
   type ExamLanguage,
@@ -115,6 +118,8 @@ interface Props {
     examId: string,
     updates: { question_id: string; marks: number }[]
   ) => Promise<void>
+  onUpdateQuestion?: (id: string, qData: Partial<QuestionBankItem>) => Promise<void>
+  onUploadImage?: (fileBlob: Blob, fileName: string) => Promise<string>
   onDeleteExam: (examId: string) => Promise<void>
   onRepublishExam?: (data: {
     examId: string
@@ -142,6 +147,8 @@ export function ExamsView({
   onToggleResultsRelease,
   onUpdateExamLanguage,
   onUpdateExamQuestionMarks,
+  onUpdateQuestion,
+  onUploadImage,
   onDeleteExam,
   onRepublishExam,
   onFetchExamSubmissions,
@@ -193,6 +200,17 @@ export function ExamsView({
   const [savingPreviewMarks, setSavingPreviewMarks] = useState(false)
   const [bulkPreviewMcqMarks, setBulkPreviewMcqMarks] = useState<number>(1)
   const [bulkPreviewEssayMarks, setBulkPreviewEssayMarks] = useState<number>(3)
+
+  // Inline Question Content Editor inside Exam Preview
+  const [editingPreviewQuestionId, setEditingPreviewQuestionId] = useState<string | null>(null)
+  const [editQBody, setEditQBody] = useState('')
+  const [editQOptions, setEditQOptions] = useState<string[]>(['', '', '', ''])
+  const [editQCorrectIdx, setEditQCorrectIdx] = useState<number>(0)
+  const [editQModelAnswer, setEditQModelAnswer] = useState('')
+  const [editQImageFile, setEditQImageFile] = useState<File | null>(null)
+  const [editQImagePreviewUrl, setEditQImagePreviewUrl] = useState<string | null>(null)
+  const [editQExistingImage, setEditQExistingImage] = useState<string | null>(null)
+  const [savingInlineQuestion, setSavingInlineQuestion] = useState(false)
   const [opensAt, setOpensAt] = useState('')
   const [closesAt, setClosesAt] = useState('')
   const [shuffle, setShuffle] = useState(true)
@@ -736,9 +754,112 @@ export function ExamsView({
     for (const q of ordered) {
       initialDraft[q.id] = getEffectiveQuestionMarks(q.id, q.marks, exam.question_marks)
     }
+    setEditingPreviewQuestionId(null)
+    setEditQImageFile(null)
+    setEditQImagePreviewUrl(null)
     setPreviewExam(exam)
     setPreviewDraftMarks(initialDraft)
     setPreviewModalOpen(true)
+  }
+
+  const handleStartInlineQuestionEdit = (q: QuestionBankItem) => {
+    setEditingPreviewQuestionId(q.id)
+    setEditQBody(q.body || '')
+    setEditQOptions(q.options && q.options.length >= 2 ? [...q.options] : ['', '', '', ''])
+    setEditQCorrectIdx(
+      q.correct && q.correct.length > 0 && typeof q.correct[0] === 'number' ? q.correct[0] : 0
+    )
+    setEditQModelAnswer(
+      q.model_answer ||
+        (Array.isArray(q.correct) && typeof q.correct[0] === 'string' ? q.correct[0] : '')
+    )
+    setEditQImageFile(null)
+    setEditQImagePreviewUrl(null)
+    setEditQExistingImage(q.image_path || null)
+  }
+
+  const handleCancelInlineQuestionEdit = () => {
+    setEditingPreviewQuestionId(null)
+    setEditQImageFile(null)
+    setEditQImagePreviewUrl(null)
+    setEditQExistingImage(null)
+  }
+
+  const handleSaveInlineQuestionEdit = async (q: QuestionBankItem, exam: ExamItem) => {
+    if (!onUpdateQuestion) return
+    if (!editQBody.trim()) {
+      alert('يرجى كتابة نص السؤال أولاً.')
+      return
+    }
+
+    const isEssay = q.type === 'essay'
+    let finalOptions: string[] = []
+    let finalCorrectIdx = 0
+
+    if (!isEssay) {
+      const indexedValid = editQOptions
+        .map((opt, idx) => ({ text: opt.trim(), origIdx: idx }))
+        .filter((item) => Boolean(item.text))
+
+      if (indexedValid.length < 2) {
+        alert('يجب إدخال خيارين على الأقل لأسئلة الاختيار من متعدد.')
+        return
+      }
+
+      finalOptions = indexedValid.map((item) => item.text)
+      const mappedIdx = indexedValid.findIndex((item) => item.origIdx === editQCorrectIdx)
+      finalCorrectIdx = mappedIdx >= 0 ? mappedIdx : 0
+    }
+
+    setSavingInlineQuestion(true)
+    try {
+      let uploadedImagePath: string | null = editQExistingImage
+
+      if (editQImageFile) {
+        try {
+          const compressed = await compressImage(editQImageFile)
+          const fileName = `${Date.now()}-${editQImageFile.name.replace(/\s+/g, '_')}`
+          if (onUploadImage) {
+            uploadedImagePath = await onUploadImage(compressed, fileName)
+          }
+        } catch (uploadErr) {
+          console.warn('[Preview Inline Image] Fallback to Data URL:', uploadErr)
+          uploadedImagePath = await new Promise<string>((resolve) => {
+            const reader = new FileReader()
+            reader.onloadend = () => resolve(reader.result as string)
+            reader.readAsDataURL(editQImageFile)
+          })
+        }
+      }
+
+      const effectiveMarks = getEffectiveQuestionMarks(
+        q.id,
+        q.marks,
+        exam.question_marks,
+        previewDraftMarks
+      )
+
+      await onUpdateQuestion(q.id, {
+        type: q.type || 'mcq',
+        body: editQBody.trim(),
+        options: isEssay ? [] : finalOptions,
+        correct: isEssay ? [] : [finalCorrectIdx],
+        marks: effectiveMarks,
+        image_path: uploadedImagePath,
+        model_answer: isEssay ? (editQModelAnswer.trim() || null) : q.model_answer,
+      })
+
+      if (onUpdateExamQuestionMarks && exam.question_marks?.[q.id] !== effectiveMarks) {
+        await onUpdateExamQuestionMarks(exam.id, [{ question_id: q.id, marks: effectiveMarks }])
+      }
+
+      handleCancelInlineQuestionEdit()
+    } catch (err: any) {
+      console.error('Error saving inline question edit:', err)
+      alert(err?.message || 'حدث خطأ أثناء حفظ تعديلات السؤال')
+    } finally {
+      setSavingInlineQuestion(false)
+    }
   }
 
   const handleSavePreviewMarks = async () => {
@@ -2752,28 +2873,30 @@ export function ExamsView({
       <Modal
         isOpen={previewModalOpen}
         onClose={() => {
-          if (savingPreviewMarks) return
+          if (savingPreviewMarks || savingInlineQuestion) return
           setPreviewModalOpen(false)
           setPreviewExam(null)
+          handleCancelInlineQuestionEdit()
         }}
-        title={`معاينة الاختبار وتعديل الدرجات: ${previewExam?.title || ''}`}
+        title={`معاينة الاختبار وتعديل الأسئلة والدرجات: ${previewExam?.title || ''}`}
         maxWidth="max-w-4xl"
       >
         {previewExam && (() => {
-          const orderedQs = resolveOrderedExamQuestions(previewExam.question_ids, questions)
-          const previewLang = normalizeExamLanguage(previewExam.language)
+          const activePreviewExam = exams.find((e) => e.id === previewExam.id) || previewExam
+          const orderedQs = resolveOrderedExamQuestions(activePreviewExam.question_ids, questions)
+          const previewLang = normalizeExamLanguage(activePreviewExam.language)
           const isPreviewEn = previewLang === 'en'
           const previewLetters = getOptionLetters(previewLang)
           const totalPreviewMarks = computeTotalExamMarks(
             orderedQs,
-            previewExam.question_marks,
+            activePreviewExam.question_marks,
             previewDraftMarks
           )
           const mcqQs = orderedQs.filter((q) => q.type !== 'essay')
           const essayQs = orderedQs.filter((q) => q.type === 'essay')
           const changedCount = orderedQs.filter((q) => {
-            const nextM = getEffectiveQuestionMarks(q.id, q.marks, previewExam.question_marks, previewDraftMarks)
-            const prevM = getEffectiveQuestionMarks(q.id, q.marks, previewExam.question_marks)
+            const nextM = getEffectiveQuestionMarks(q.id, q.marks, activePreviewExam.question_marks, previewDraftMarks)
+            const prevM = getEffectiveQuestionMarks(q.id, q.marks, activePreviewExam.question_marks)
             return nextM !== prevM || nextM !== Number(q.marks || 1)
           }).length
 
@@ -2866,24 +2989,27 @@ export function ExamsView({
                   const currentMarks = getEffectiveQuestionMarks(
                     q.id,
                     q.marks,
-                    previewExam.question_marks,
+                    activePreviewExam.question_marks,
                     previewDraftMarks
                   )
                   const bankMarks = sanitizeExamQuestionMarks(q.marks, 1)
                   const isEssay = q.type === 'essay'
                   const isChanged = currentMarks !== bankMarks
                   const qLesson = q.lesson || extractLessonFromTopic(q.topic)
+                  const isEditingThis = editingPreviewQuestionId === q.id
 
                   return (
                     <div
                       key={q.id}
                       className={`rounded-2xl border p-4 transition ${
-                        isChanged
+                        isEditingThis
+                          ? 'border-[#1d5ca8] bg-blue-50/20 ring-2 ring-[#1d5ca8]/20'
+                          : isChanged
                           ? 'border-emerald-300 bg-emerald-50/30 ring-1 ring-emerald-200/70'
                           : 'border-slate-200 bg-white'
                       }`}
                     >
-                      {/* Top Bar: Badges + Per-Question Marks Input */}
+                      {/* Top Bar: Badges + Edit Question Button + Per-Question Marks Input */}
                       <div className="flex flex-wrap items-center justify-between gap-2 pb-2.5 border-b border-slate-100">
                         <div className="flex flex-wrap items-center gap-1.5 text-[11px] font-bold">
                           <span className="inline-flex min-w-7 h-6 px-2 items-center justify-center rounded-lg bg-[#153b68] text-white">
@@ -2910,8 +3036,20 @@ export function ExamsView({
                           )}
                         </div>
 
-                        {/* Interactive Marks Stepper */}
-                        <div className="flex items-center gap-1.5">
+                        {/* Edit Question + Interactive Marks Stepper */}
+                        <div className="flex flex-wrap items-center gap-2">
+                          {onUpdateQuestion && !isEditingThis && (
+                            <button
+                              type="button"
+                              disabled={!teacherStatus.isActive || savingInlineQuestion}
+                              onClick={() => handleStartInlineQuestionEdit(q)}
+                              className="inline-flex items-center gap-1 rounded-lg border border-blue-200 bg-blue-50/70 px-2.5 py-1 text-[11px] font-bold text-[#1d5ca8] hover:bg-blue-100 disabled:opacity-40"
+                              title="تعديل نص السؤال أو الصورة أو الخيارات أو الإجابة الصحيحة"
+                            >
+                              <Edit3 className="size-3" />
+                              <span>تعديل السؤال</span>
+                            </button>
+                          )}
                           <span className="text-[11px] font-bold text-slate-500">درجة السؤال:</span>
                           <div className="flex items-center rounded-xl border border-slate-200 bg-slate-50 overflow-hidden">
                             <button
@@ -2957,54 +3095,242 @@ export function ExamsView({
                         </div>
                       </div>
 
-                      {/* Question Content Preview (using Exam language & direction) */}
-                      <div dir={isPreviewEn ? 'ltr' : 'rtl'} className={`mt-3 ${isPreviewEn ? 'text-left' : 'text-right'}`}>
-                        <MathRenderer text={q.body} as="p" className="text-xs sm:text-sm font-bold text-slate-800 leading-relaxed" />
-
-                        {q.image_path && (
-                          <div className="mt-2.5 flex justify-center">
-                            {/* eslint-disable-next-line @next/next/no-img-element */}
-                            <img
-                              src={q.image_path}
-                              alt={isPreviewEn ? `Question ${idx + 1}` : `سؤال ${idx + 1}`}
-                              className="max-h-32 w-auto rounded-lg border border-slate-200 object-contain"
+                      {/* Inline Question Editor OR Question Content Preview */}
+                      {isEditingThis ? (
+                        <div className="mt-3 space-y-3 rounded-xl border border-blue-200 bg-white p-3.5 text-xs">
+                          <div>
+                            <label className="mb-1 block font-bold text-slate-700">
+                              نص السؤال (يمكنك تعديل الصيغة أو الأرقام أو المعادلات):
+                            </label>
+                            <textarea
+                              rows={3}
+                              value={editQBody}
+                              onChange={(e) => setEditQBody(e.target.value)}
+                              dir={isPreviewEn ? 'ltr' : 'auto'}
+                              className="w-full rounded-xl border border-slate-200 p-2.5 text-xs sm:text-sm font-medium outline-hidden focus:border-[#1d5ca8]"
                             />
+                            {editQBody.trim() && (
+                              <div
+                                dir={isPreviewEn ? 'ltr' : 'rtl'}
+                                className="mt-1.5 rounded-lg bg-slate-50 px-3 py-2 border border-slate-100"
+                              >
+                                <span className="text-[10px] font-bold text-slate-400 block mb-0.5">معاينة العرض:</span>
+                                <MathRenderer text={editQBody} as="p" className="text-xs font-bold text-slate-800" />
+                              </div>
+                            )}
                           </div>
-                        )}
 
-                        {isEssay ? (
-                          q.model_answer ? (
-                            <div className="mt-2.5 rounded-xl border border-amber-200 bg-amber-50/50 p-2.5 text-xs text-slate-700">
-                              <span className="font-bold text-amber-900">
-                                {isPreviewEn ? 'Model Answer: ' : 'الإجابة النموذجية: '}
-                              </span>
-                              <MathRenderer text={q.model_answer} as="span" />
-                            </div>
-                          ) : null
-                        ) : (
-                          <div className="mt-2.5 grid grid-cols-1 sm:grid-cols-2 gap-1.5 text-xs">
-                            {(q.options || []).map((opt, oIdx) => {
-                              const isCorrect = q.correct?.includes(oIdx)
-                              return (
-                                <div
-                                  key={oIdx}
-                                  className={`flex items-center gap-2 rounded-lg border px-2.5 py-1.5 ${
-                                    isCorrect
-                                      ? 'border-emerald-300 bg-emerald-50 text-emerald-900 font-bold'
-                                      : 'border-slate-200 bg-slate-50/70 text-slate-700'
-                                  }`}
+                          {/* Question Image Editor */}
+                          <div className="space-y-1.5">
+                            <label className="block font-bold text-slate-700">صورة السؤال (اختياري):</label>
+                            {(editQImagePreviewUrl || editQExistingImage) && (
+                              <div className="relative inline-block rounded-xl border border-slate-200 bg-slate-50 p-1.5">
+                                {/* eslint-disable-next-line @next/next/no-img-element */}
+                                <img
+                                  src={editQImagePreviewUrl || editQExistingImage || ''}
+                                  alt="صورة السؤال"
+                                  className="max-h-32 w-auto rounded-lg object-contain"
+                                />
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setEditQImageFile(null)
+                                    setEditQImagePreviewUrl(null)
+                                    setEditQExistingImage(null)
+                                  }}
+                                  className="absolute -top-2 -left-2 grid size-6 place-items-center rounded-full bg-rose-600 text-white shadow-sm hover:bg-rose-700"
+                                  title="حذف الصورة"
                                 >
-                                  <span className="grid size-5 shrink-0 place-items-center rounded-full border border-current text-[10px] font-bold">
-                                    {previewLetters[oIdx] || oIdx + 1}
-                                  </span>
-                                  <MathRenderer text={opt} as="span" className="min-w-0 flex-1" />
-                                  {isCorrect && <CheckCircle2 className="size-3.5 shrink-0 text-emerald-600" />}
-                                </div>
-                              )
-                            })}
+                                  <X className="size-3.5" />
+                                </button>
+                              </div>
+                            )}
+                            <div className="flex flex-wrap items-center gap-2">
+                              <label className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-slate-200 bg-slate-50 px-3 py-1.5 text-[11px] font-bold text-slate-700 hover:bg-slate-100">
+                                <Upload className="size-3.5 text-[#1d5ca8]" />
+                                <span>
+                                  {editQImagePreviewUrl || editQExistingImage ? 'تغيير الصورة' : 'إرفاق صورة للسؤال'}
+                                </span>
+                                <input
+                                  type="file"
+                                  accept="image/*"
+                                  className="hidden"
+                                  onChange={(e) => {
+                                    const file = e.target.files?.[0]
+                                    if (!file) return
+                                    setEditQImageFile(file)
+                                    setEditQImagePreviewUrl(URL.createObjectURL(file))
+                                  }}
+                                />
+                              </label>
+                            </div>
                           </div>
-                        )}
-                      </div>
+
+                          {/* Options + Correct Answer OR Essay Model Answer */}
+                          {isEssay ? (
+                            <div>
+                              <label className="mb-1 block font-bold text-slate-700">
+                                الإجابة النموذجية / خطوات الحل:
+                              </label>
+                              <textarea
+                                rows={3}
+                                value={editQModelAnswer}
+                                onChange={(e) => setEditQModelAnswer(e.target.value)}
+                                dir={isPreviewEn ? 'ltr' : 'auto'}
+                                className="w-full rounded-xl border border-slate-200 p-2.5 text-xs outline-hidden focus:border-[#1d5ca8]"
+                              />
+                            </div>
+                          ) : (
+                            <div className="space-y-2">
+                              <div className="flex items-center justify-between">
+                                <label className="font-bold text-slate-700">
+                                  الخيارات (انقر على الحرف لتحديد الإجابة الصحيحة):
+                                </label>
+                                <button
+                                  type="button"
+                                  onClick={() => setEditQOptions((prev) => [...prev, ''])}
+                                  className="inline-flex items-center gap-1 text-[11px] font-bold text-[#1d5ca8] hover:underline"
+                                >
+                                  <Plus className="size-3" />
+                                  <span>إضافة خيار</span>
+                                </button>
+                              </div>
+                              <div className="space-y-1.5">
+                                {editQOptions.map((optVal, oIdx) => {
+                                  const isSelectedCorrect = editQCorrectIdx === oIdx
+                                  return (
+                                    <div key={oIdx} className="flex items-center gap-2">
+                                      <button
+                                        type="button"
+                                        onClick={() => setEditQCorrectIdx(oIdx)}
+                                        className={`inline-flex shrink-0 items-center gap-1 rounded-lg border px-2 py-1.5 text-[11px] font-bold transition ${
+                                          isSelectedCorrect
+                                            ? 'border-emerald-500 bg-emerald-600 text-white shadow-2xs'
+                                            : 'border-slate-200 bg-slate-50 text-slate-600 hover:bg-slate-100'
+                                        }`}
+                                        title="تحديد كإجابة صحيحة"
+                                      >
+                                        <span>{previewLetters[oIdx] || oIdx + 1}</span>
+                                        {isSelectedCorrect && <CheckCircle2 className="size-3" />}
+                                      </button>
+                                      <input
+                                        type="text"
+                                        value={optVal}
+                                        onChange={(e) => {
+                                          const val = e.target.value
+                                          setEditQOptions((prev) =>
+                                            prev.map((item, idx2) => (idx2 === oIdx ? val : item))
+                                          )
+                                        }}
+                                        dir={isPreviewEn ? 'ltr' : 'auto'}
+                                        placeholder={`نص الخيار ${previewLetters[oIdx] || oIdx + 1}`}
+                                        className={`flex-1 rounded-xl border p-2 text-xs font-medium outline-hidden focus:border-[#1d5ca8] ${
+                                          isSelectedCorrect
+                                            ? 'border-emerald-300 bg-emerald-50/40'
+                                            : 'border-slate-200 bg-white'
+                                        }`}
+                                      />
+                                      {editQOptions.length > 2 && (
+                                        <button
+                                          type="button"
+                                          onClick={() => {
+                                            setEditQOptions((prev) => prev.filter((_, idx2) => idx2 !== oIdx))
+                                            if (editQCorrectIdx === oIdx) setEditQCorrectIdx(0)
+                                            else if (editQCorrectIdx > oIdx) setEditQCorrectIdx((c) => c - 1)
+                                          }}
+                                          className="p-1 text-slate-400 hover:text-rose-600"
+                                          title="حذف هذا الخيار"
+                                        >
+                                          <Trash2 className="size-3.5" />
+                                        </button>
+                                      )}
+                                    </div>
+                                  )
+                                })}
+                              </div>
+                            </div>
+                          )}
+
+                          {/* Inline Save / Cancel */}
+                          <div className="flex items-center justify-end gap-2 pt-2 border-t border-slate-100">
+                            <button
+                              type="button"
+                              disabled={savingInlineQuestion}
+                              onClick={handleCancelInlineQuestionEdit}
+                              className="rounded-lg border border-slate-200 px-3 py-1.5 text-[11px] font-bold text-slate-600 hover:bg-slate-50"
+                            >
+                              إلغاء التعديل
+                            </button>
+                            <button
+                              type="button"
+                              disabled={savingInlineQuestion}
+                              onClick={() => handleSaveInlineQuestionEdit(q, activePreviewExam)}
+                              className="inline-flex items-center gap-1 rounded-lg bg-emerald-600 px-3.5 py-1.5 text-[11px] font-bold text-white hover:bg-emerald-700 disabled:opacity-50"
+                            >
+                              {savingInlineQuestion ? (
+                                <>
+                                  <Loader2 className="size-3 animate-spin" />
+                                  <span>جاري الحفظ...</span>
+                                </>
+                              ) : (
+                                <>
+                                  <Check className="size-3.5" />
+                                  <span>حفظ تعديل السؤال في الاختبار والبنك</span>
+                                </>
+                              )}
+                            </button>
+                          </div>
+                        </div>
+                      ) : (
+                        /* Question Content Preview (using Exam language & direction) */
+                        <div dir={isPreviewEn ? 'ltr' : 'rtl'} className={`mt-3 ${isPreviewEn ? 'text-left' : 'text-right'}`}>
+                          <MathRenderer text={q.body} as="p" className="text-xs sm:text-sm font-bold text-slate-800 leading-relaxed" />
+
+                          {q.image_path && (
+                            <div className="mt-2.5 flex justify-center">
+                              {/* eslint-disable-next-line @next/next/no-img-element */}
+                              <img
+                                src={q.image_path}
+                                alt={isPreviewEn ? `Question ${idx + 1}` : `سؤال ${idx + 1}`}
+                                className="max-h-32 w-auto rounded-lg border border-slate-200 object-contain"
+                              />
+                            </div>
+                          )}
+
+                          {isEssay ? (
+                            q.model_answer ? (
+                              <div className="mt-2.5 rounded-xl border border-amber-200 bg-amber-50/50 p-2.5 text-xs text-slate-700">
+                                <span className="font-bold text-amber-900">
+                                  {isPreviewEn ? 'Model Answer: ' : 'الإجابة النموذجية: '}
+                                </span>
+                                <MathRenderer text={q.model_answer} as="span" />
+                              </div>
+                            ) : null
+                          ) : (
+                            <div className="mt-2.5 grid grid-cols-1 sm:grid-cols-2 gap-1.5 text-xs">
+                              {(q.options || []).map((opt, oIdx) => {
+                                const isCorrect = q.correct?.includes(oIdx)
+                                return (
+                                  <div
+                                    key={oIdx}
+                                    className={`flex items-center gap-2 rounded-lg border px-2.5 py-1.5 ${
+                                      isCorrect
+                                        ? 'border-emerald-300 bg-emerald-50 text-emerald-900 font-bold'
+                                        : 'border-slate-200 bg-slate-50/70 text-slate-700'
+                                    }`}
+                                  >
+                                    <span className="grid size-5 shrink-0 place-items-center rounded-full border border-current text-[10px] font-bold">
+                                      {previewLetters[oIdx] || oIdx + 1}
+                                    </span>
+                                    <MathRenderer text={opt} as="span" className="min-w-0 flex-1" />
+                                    {isCorrect && <CheckCircle2 className="size-3.5 shrink-0 text-emerald-600" />}
+                                  </div>
+                                )
+                              })}
+                            </div>
+                          )}
+                        </div>
+                      )}
                     </div>
                   )
                 })}
