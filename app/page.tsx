@@ -6,6 +6,7 @@ import { createClient } from '@/lib/supabase/browser'
 import { evaluateTeacherStatus, type TeacherStatus } from '@/lib/teacher-status'
 import { generateOccurrencesForWeeks, formatLocalDate } from '@/lib/occurrences'
 import { normalizeArabicDigits } from '@/lib/access-code'
+import { groupMarkUpdatesByValue, sanitizeExamQuestionMarks } from '@/lib/exam-marks'
 
 // UI Components
 import { Sidebar } from '@/components/Sidebar'
@@ -342,26 +343,38 @@ export default function TeacherAppPage() {
         // Fetch Exams
         const { data: exData } = await supabase
           .from('exams')
-          .select('*, exam_questions(question_id)')
+          .select('*, exam_questions(question_id, position, marks_override)')
           .order('created_at', { ascending: false })
 
         if (exData) {
           setExams(
-            exData.map((e: any) => ({
-              id: e.id,
-              title: e.title,
-              group_id: e.group_id,
-              grade: e.grade,
-              duration_min: e.duration_min,
-              opens_at: e.opens_at,
-              closes_at: e.closes_at,
-              shuffle: e.shuffle,
-              language: e.language === 'en' ? 'en' : 'ar',
-              results_released: e.results_released,
-              public_token: e.public_token,
-              question_ids: e.exam_questions?.map((eq: any) => eq.question_id) || [],
-              created_at: e.created_at,
-            }))
+            exData.map((e: any) => {
+              const sortedLinks = [...(e.exam_questions || [])].sort(
+                (a: any, b: any) => (a.position ?? 0) - (b.position ?? 0)
+              )
+              const questionMarks: Record<string, number> = {}
+              for (const eq of sortedLinks) {
+                if (eq.marks_override !== null && eq.marks_override !== undefined) {
+                  questionMarks[eq.question_id] = Number(eq.marks_override)
+                }
+              }
+              return {
+                id: e.id,
+                title: e.title,
+                group_id: e.group_id,
+                grade: e.grade,
+                duration_min: e.duration_min,
+                opens_at: e.opens_at,
+                closes_at: e.closes_at,
+                shuffle: e.shuffle,
+                language: e.language === 'en' ? 'en' : 'ar',
+                results_released: e.results_released,
+                public_token: e.public_token,
+                question_ids: sortedLinks.map((eq: any) => eq.question_id),
+                question_marks: questionMarks,
+                created_at: e.created_at,
+              }
+            })
           )
         }
 
@@ -1324,7 +1337,7 @@ export default function TeacherAppPage() {
     shuffle: boolean
     language?: 'ar' | 'en'
     question_ids: string[]
-  }) => {
+  }): Promise<ExamItem> => {
     const supabase = createClient()
     const {
       data: { user },
@@ -1371,31 +1384,114 @@ export default function TeacherAppPage() {
           )
         }
         await loadData()
-        return
+        return {
+          id: newExam.id,
+          title: newExam.title,
+          group_id: newExam.group_id,
+          grade: newExam.grade,
+          duration_min: newExam.duration_min,
+          opens_at: newExam.opens_at,
+          closes_at: newExam.closes_at,
+          shuffle: newExam.shuffle,
+          language: (newExam as any).language === 'en' ? 'en' : examLang,
+          results_released: Boolean(newExam.results_released),
+          public_token: newExam.public_token,
+          question_ids: examData.question_ids,
+          question_marks: {},
+          created_at: newExam.created_at,
+        }
       }
     }
 
     // Local fallback
     const id = `exam-${Date.now()}`
     const token = Math.random().toString(36).substring(2, 14)
-    setExams((prev) => [
-      {
-        id,
-        title: examData.title,
-        group_id: examData.group_id || null,
-        grade: examData.grade || null,
-        duration_min: examData.duration_min,
-        opens_at: examData.opens_at || null,
-        closes_at: examData.closes_at || null,
-        shuffle: examData.shuffle,
-        language: examLang,
-        results_released: false,
-        public_token: token,
-        question_ids: examData.question_ids,
-        created_at: new Date().toISOString(),
-      },
-      ...prev,
-    ])
+    const createdFallback: ExamItem = {
+      id,
+      title: examData.title,
+      group_id: examData.group_id || null,
+      grade: examData.grade || null,
+      duration_min: examData.duration_min,
+      opens_at: examData.opens_at || null,
+      closes_at: examData.closes_at || null,
+      shuffle: examData.shuffle,
+      language: examLang,
+      results_released: false,
+      public_token: token,
+      question_ids: examData.question_ids,
+      question_marks: {},
+      created_at: new Date().toISOString(),
+    }
+    setExams((prev) => [createdFallback, ...prev])
+    return createdFallback
+  }
+
+  const handleUpdateExamQuestionMarks = async (
+    examId: string,
+    updates: { question_id: string; marks: number }[]
+  ) => {
+    if (!updates || updates.length === 0) return
+
+    const grouped = groupMarkUpdatesByValue(updates)
+    const supabase = createClient()
+    const {
+      data: { user },
+    } = await supabase.auth.getUser()
+
+    if (user) {
+      for (const group of grouped) {
+        for (let i = 0; i < group.questionIds.length; i += 100) {
+          const chunk = group.questionIds.slice(i, i + 100)
+
+          // Update Question Bank marks
+          const { error: qErr } = await supabase
+            .from('questions')
+            .update({ marks: group.marks })
+            .eq('teacher_id', user.id)
+            .in('id', chunk)
+
+          if (qErr) {
+            console.error('[UpdateExamQuestionMarks] Error updating questions bank:', qErr)
+            throw new Error(qErr.message || 'فشل تحديث درجات الأسئلة في بنك الأسئلة')
+          }
+
+          // Sync marks inside exam_questions as well
+          const { error: eqErr } = await supabase
+            .from('exam_questions')
+            .update({ marks_override: group.marks })
+            .eq('exam_id', examId)
+            .in('question_id', chunk)
+
+          if (eqErr) {
+            console.error('[UpdateExamQuestionMarks] Error updating exam_questions:', eqErr)
+            throw new Error(eqErr.message || 'فشل تحديث درجات الأسئلة داخل الاختبار')
+          }
+        }
+      }
+
+      await loadData()
+      return
+    }
+
+    // Local fallback update for both Question Bank and Exam
+    const updateMap = new Map<string, number>()
+    for (const item of updates) {
+      updateMap.set(item.question_id, sanitizeExamQuestionMarks(item.marks, 1))
+    }
+
+    setQuestions((prev) =>
+      prev.map((q) => (updateMap.has(q.id) ? { ...q, marks: updateMap.get(q.id)! } : q))
+    )
+    setExams((prev) =>
+      prev.map((ex) => {
+        if (ex.id !== examId) return ex
+        const nextQuestionMarks = { ...(ex.question_marks || {}) }
+        updateMap.forEach((m, qId) => {
+          nextQuestionMarks[qId] = m
+        })
+        return { ...ex, question_marks: nextQuestionMarks }
+      })
+    )
   }
 
   const handleToggleResultsRelease = async (examId: string, currentReleased: boolean) => {
@@ -1967,6 +2063,7 @@ export default function TeacherAppPage() {
               onCreateExam={handleCreateExam}
               onToggleResultsRelease={handleToggleResultsRelease}
               onUpdateExamLanguage={handleUpdateExamLanguage}
+              onUpdateExamQuestionMarks={handleUpdateExamQuestionMarks}
               onDeleteExam={handleDeleteExam}
               onRepublishExam={handleRepublishExam}
               onFetchExamSubmissions={handleFetchExamSubmissions}

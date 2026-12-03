@@ -32,6 +32,8 @@ import {
   Check,
   Sparkles,
   Globe,
+  ListChecks,
+  Save,
 } from 'lucide-react'
 import { Modal } from '@/components/ui/modal'
 import { DateTimePicker } from '@/components/ui/datetime-picker'
@@ -45,6 +47,12 @@ import {
   getOptionLetters,
   normalizeExamLanguage,
 } from '@/lib/exam-language'
+import {
+  computeTotalExamMarks,
+  getEffectiveQuestionMarks,
+  resolveOrderedExamQuestions,
+  sanitizeExamQuestionMarks,
+} from '@/lib/exam-marks'
 import type { TeacherStatus } from '@/lib/teacher-status'
 import type { GroupItem } from '../groups/GroupsView'
 import type { QuestionBankItem } from '../questions/QuestionsView'
@@ -63,6 +71,7 @@ export interface ExamItem {
   results_released: boolean
   public_token: string
   question_ids: string[]
+  question_marks?: Record<string, number>
   created_at: string
 }
 
@@ -99,9 +108,13 @@ interface Props {
     shuffle: boolean
     language?: ExamLanguage
     question_ids: string[]
-  }) => Promise<void>
+  }) => Promise<ExamItem | void>
   onToggleResultsRelease: (examId: string, currentReleased: boolean) => Promise<void>
   onUpdateExamLanguage?: (examId: string, language: ExamLanguage) => Promise<void>
+  onUpdateExamQuestionMarks?: (
+    examId: string,
+    updates: { question_id: string; marks: number }[]
+  ) => Promise<void>
   onDeleteExam: (examId: string) => Promise<void>
   onRepublishExam?: (data: {
     examId: string
@@ -128,6 +141,7 @@ export function ExamsView({
   onCreateExam,
   onToggleResultsRelease,
   onUpdateExamLanguage,
+  onUpdateExamQuestionMarks,
   onDeleteExam,
   onRepublishExam,
   onFetchExamSubmissions,
@@ -170,6 +184,15 @@ export function ExamsView({
   const [targetGroupId, setTargetGroupId] = useState<string>('')
   const [durationMin, setDurationMin] = useState(30)
   const [examLanguage, setExamLanguage] = useState<ExamLanguage>('ar')
+  const [openPreviewAfterCreate, setOpenPreviewAfterCreate] = useState(true)
+
+  // Exam Preview & Per-Question Marks Editor state
+  const [previewModalOpen, setPreviewModalOpen] = useState(false)
+  const [previewExam, setPreviewExam] = useState<ExamItem | null>(null)
+  const [previewDraftMarks, setPreviewDraftMarks] = useState<Record<string, number>>({})
+  const [savingPreviewMarks, setSavingPreviewMarks] = useState(false)
+  const [bulkPreviewMcqMarks, setBulkPreviewMcqMarks] = useState<number>(1)
+  const [bulkPreviewEssayMarks, setBulkPreviewEssayMarks] = useState<number>(3)
   const [opensAt, setOpensAt] = useState('')
   const [closesAt, setClosesAt] = useState('')
   const [shuffle, setShuffle] = useState(true)
@@ -678,7 +701,7 @@ export function ExamsView({
     setSavingExam(true)
     try {
       const targetGroup = groups.find((g) => g.id === targetGroupId)
-      await onCreateExam({
+      const createdExam = await onCreateExam({
         title: title.trim(),
         group_id: targetGroupId || null,
         grade: targetGroup?.grade || null,
@@ -695,11 +718,64 @@ export function ExamsView({
       setExamLanguage('ar')
       setSelectedQuestionIds([])
       setLessonCounts({})
+
+      if (openPreviewAfterCreate && createdExam && createdExam.question_ids.length > 0) {
+        handleOpenPreviewModal(createdExam)
+      }
     } catch (err) {
       console.error(err)
       alert('فشل إنشاء الاختبار')
     } finally {
       setSavingExam(false)
+    }
+  }
+
+  const handleOpenPreviewModal = (exam: ExamItem) => {
+    const ordered = resolveOrderedExamQuestions(exam.question_ids, questions)
+    const initialDraft: Record<string, number> = {}
+    for (const q of ordered) {
+      initialDraft[q.id] = getEffectiveQuestionMarks(q.id, q.marks, exam.question_marks)
+    }
+    setPreviewExam(exam)
+    setPreviewDraftMarks(initialDraft)
+    setPreviewModalOpen(true)
+  }
+
+  const handleSavePreviewMarks = async () => {
+    if (!previewExam) return
+    const ordered = resolveOrderedExamQuestions(previewExam.question_ids, questions)
+    const updates: { question_id: string; marks: number }[] = []
+
+    for (const q of ordered) {
+      const nextMarks = getEffectiveQuestionMarks(
+        q.id,
+        q.marks,
+        previewExam.question_marks,
+        previewDraftMarks
+      )
+      const currentExamMarks = getEffectiveQuestionMarks(q.id, q.marks, previewExam.question_marks)
+      if (nextMarks !== currentExamMarks || nextMarks !== Number(q.marks || 1)) {
+        updates.push({ question_id: q.id, marks: nextMarks })
+      }
+    }
+
+    if (updates.length === 0 || !onUpdateExamQuestionMarks) {
+      setPreviewModalOpen(false)
+      setPreviewExam(null)
+      return
+    }
+
+    setSavingPreviewMarks(true)
+    try {
+      await onUpdateExamQuestionMarks(previewExam.id, updates)
+      setPreviewModalOpen(false)
+      setPreviewExam(null)
+      alert(`تم حفظ وتحديث درجات ${updates.length} سؤال في الاختبار وفي بنك الأسئلة بنجاح!`)
+    } catch (err: any) {
+      console.error('Error saving exam preview marks:', err)
+      alert(err?.message || 'فشل حفظ درجات الأسئلة')
+    } finally {
+      setSavingPreviewMarks(false)
     }
   }
 
@@ -852,6 +928,15 @@ export function ExamsView({
                     <Shuffle className="size-3.5 text-slate-400" />
                     {exam.shuffle ? 'ترتيب عشوائي' : 'ترتيب ثابت'}
                   </span>
+                  <span className="flex items-center gap-1 font-semibold text-slate-600">
+                    <ListChecks className="size-3.5 text-emerald-600" />
+                    {exam.question_ids.length} سؤال ·{' '}
+                    {computeTotalExamMarks(
+                      resolveOrderedExamQuestions(exam.question_ids, questions),
+                      exam.question_marks
+                    )}{' '}
+                    درجة
+                  </span>
                   {exam.closes_at && (
                     <span
                       className={`flex items-center gap-1 ${
@@ -899,6 +984,15 @@ export function ExamsView({
                   >
                     <RotateCcw className="size-3.5 text-indigo-600" />
                     <span>{isEnded ? 'إعادة فتح للغائبين' : 'تمديد / إعادة نشر'}</span>
+                  </button>
+
+                  <button
+                    onClick={() => handleOpenPreviewModal(exam)}
+                    className="inline-flex items-center gap-1 rounded-lg border border-emerald-200 bg-emerald-50/70 px-2.5 py-1.5 text-xs font-bold text-emerald-800 hover:bg-emerald-100"
+                    title="معاينة أسئلة الاختبار وتعديل درجة كل سؤال (مع الحفظ في بنك الأسئلة)"
+                  >
+                    <Edit3 className="size-3.5 text-emerald-700" />
+                    <span>معاينة والدرجات</span>
                   </button>
 
                   <button
@@ -1604,6 +1698,23 @@ export function ExamsView({
             )}
           </div>
 
+          <label className="flex items-start gap-2 rounded-xl border border-blue-200 bg-blue-50/50 p-3 text-xs cursor-pointer">
+            <input
+              type="checkbox"
+              checked={openPreviewAfterCreate}
+              onChange={(e) => setOpenPreviewAfterCreate(e.target.checked)}
+              className="size-4 mt-0.5 rounded text-[#1d5ca8]"
+            />
+            <div>
+              <span className="font-bold text-[#153b68]">
+                فتح معاينة الاختبار لتعديل درجة كل سؤال بعد الإنشاء مباشرة
+              </span>
+              <p className="mt-0.5 text-[11px] text-blue-800/80">
+                يتيح لك مراجعة الأسئلة المختارة أو المسحوبة عشوائياً وتعديل درجة كل سؤال (ويُحدَّث ذلك تلقائياً في بنك الأسئلة أيضاً).
+              </p>
+            </div>
+          </label>
+
           <div className="mt-5 flex justify-end gap-2 pt-2">
             <button
               type="button"
@@ -2073,9 +2184,9 @@ export function ExamsView({
 
                   {/* Exam Questions */}
                   <div className="mt-6 space-y-6">
-                    {questions
-                      .filter((q) => printExam.question_ids.includes(q.id))
-                      .map((q, idx) => (
+                    {resolveOrderedExamQuestions(printExam.question_ids, questions).map((q, idx) => {
+                      const qMarks = getEffectiveQuestionMarks(q.id, q.marks, printExam.question_marks)
+                      return (
                         <div key={q.id} className="break-inside-avoid border-b border-slate-100 pb-5">
                           <div className="flex items-start justify-between gap-3">
                             <h4 className="text-sm font-bold text-slate-900 leading-relaxed">
@@ -2085,7 +2196,7 @@ export function ExamsView({
                               <MathRenderer text={q.body} as="span" />
                             </h4>
                             <span className="shrink-0 rounded-md bg-slate-100 px-2 py-0.5 text-[11px] font-bold text-slate-600">
-                              {formatMarksBadge(q.marks || 1, printLang)}
+                              {formatMarksBadge(qMarks, printLang)}
                             </span>
                           </div>
 
@@ -2132,7 +2243,8 @@ export function ExamsView({
                             </div>
                           )}
                         </div>
-                      ))}
+                      )
+                    })}
                   </div>
 
                   {/* Paper Footer */}
@@ -2634,6 +2746,312 @@ export function ExamsView({
             </button>
           </div>
         </form>
+      </Modal>
+
+      {/* Exam Preview & Per-Question Marks Editor Modal */}
+      <Modal
+        isOpen={previewModalOpen}
+        onClose={() => {
+          if (savingPreviewMarks) return
+          setPreviewModalOpen(false)
+          setPreviewExam(null)
+        }}
+        title={`معاينة الاختبار وتعديل الدرجات: ${previewExam?.title || ''}`}
+        maxWidth="max-w-4xl"
+      >
+        {previewExam && (() => {
+          const orderedQs = resolveOrderedExamQuestions(previewExam.question_ids, questions)
+          const previewLang = normalizeExamLanguage(previewExam.language)
+          const isPreviewEn = previewLang === 'en'
+          const previewLetters = getOptionLetters(previewLang)
+          const totalPreviewMarks = computeTotalExamMarks(
+            orderedQs,
+            previewExam.question_marks,
+            previewDraftMarks
+          )
+          const mcqQs = orderedQs.filter((q) => q.type !== 'essay')
+          const essayQs = orderedQs.filter((q) => q.type === 'essay')
+          const changedCount = orderedQs.filter((q) => {
+            const nextM = getEffectiveQuestionMarks(q.id, q.marks, previewExam.question_marks, previewDraftMarks)
+            const prevM = getEffectiveQuestionMarks(q.id, q.marks, previewExam.question_marks)
+            return nextM !== prevM || nextM !== Number(q.marks || 1)
+          }).length
+
+          const applyTypeBulkMarks = (targetType: 'mcq' | 'essay', marksValue: number) => {
+            const clean = sanitizeExamQuestionMarks(marksValue, 1)
+            setPreviewDraftMarks((prev) => {
+              const next = { ...prev }
+              for (const q of orderedQs) {
+                const isEssay = q.type === 'essay'
+                if ((targetType === 'essay' && isEssay) || (targetType === 'mcq' && !isEssay)) {
+                  next[q.id] = clean
+                }
+              }
+              return next
+            })
+          }
+
+          return (
+            <div className="space-y-4">
+              {/* Summary & Sync Info Banner */}
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 rounded-2xl border border-blue-200 bg-blue-50/70 p-3.5 text-xs">
+                <div className="space-y-1">
+                  <p className="font-extrabold text-[#153b68]">
+                    مراجعة أسئلة الاختبار وتحديد درجة كل سؤال ({orderedQs.length} سؤال)
+                  </p>
+                  <p className="text-[11px] text-blue-800/90">
+                    أي تعديل تقوم به على درجة أي سؤال هنا سيتم حفظه تلقائياً في هذا الاختبار <strong>وفي بنك الأسئلة أيضاً</strong>.
+                  </p>
+                </div>
+                <div className="flex shrink-0 items-center gap-2 self-end sm:self-center">
+                  <div className="rounded-xl bg-white border border-blue-200 px-3 py-1.5 text-center shadow-2xs">
+                    <p className="text-[10px] text-slate-400 font-bold">إجمالي الدرجات</p>
+                    <p className="text-sm font-black text-[#153b68]">{totalPreviewMarks} درجة</p>
+                  </div>
+                </div>
+              </div>
+
+              {/* Quick Bulk Set Toolbar inside Exam Preview */}
+              {(mcqQs.length > 0 || essayQs.length > 0) && (
+                <div className="flex flex-wrap items-center gap-3 rounded-xl border border-slate-200 bg-slate-50 p-2.5 text-xs">
+                  <span className="font-bold text-slate-700">ضبط سريع بالنوع:</span>
+                  {mcqQs.length > 0 && (
+                    <div className="flex items-center gap-1.5 rounded-lg bg-white border border-slate-200 px-2 py-1">
+                      <span className="text-[11px] font-bold text-[#1d5ca8]">الاختياري ({mcqQs.length}):</span>
+                      <input
+                        type="number"
+                        min="0.5"
+                        max="100"
+                        step="0.5"
+                        value={bulkPreviewMcqMarks}
+                        onChange={(e) => setBulkPreviewMcqMarks(Number(e.target.value))}
+                        className="w-14 rounded border border-slate-200 px-1.5 py-0.5 text-center font-bold outline-hidden"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => applyTypeBulkMarks('mcq', bulkPreviewMcqMarks)}
+                        className="rounded bg-[#1d5ca8] px-2 py-0.5 text-[11px] font-bold text-white hover:bg-[#164e93]"
+                      >
+                        تطبيق
+                      </button>
+                    </div>
+                  )}
+                  {essayQs.length > 0 && (
+                    <div className="flex items-center gap-1.5 rounded-lg bg-white border border-slate-200 px-2 py-1">
+                      <span className="text-[11px] font-bold text-amber-700">المقالي ({essayQs.length}):</span>
+                      <input
+                        type="number"
+                        min="0.5"
+                        max="100"
+                        step="0.5"
+                        value={bulkPreviewEssayMarks}
+                        onChange={(e) => setBulkPreviewEssayMarks(Number(e.target.value))}
+                        className="w-14 rounded border border-slate-200 px-1.5 py-0.5 text-center font-bold outline-hidden"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => applyTypeBulkMarks('essay', bulkPreviewEssayMarks)}
+                        className="rounded bg-amber-600 px-2 py-0.5 text-[11px] font-bold text-white hover:bg-amber-700"
+                      >
+                        تطبيق
+                      </button>
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {/* Preview Questions List */}
+              <div className="max-h-[55vh] overflow-y-auto space-y-3 pr-1">
+                {orderedQs.map((q, idx) => {
+                  const currentMarks = getEffectiveQuestionMarks(
+                    q.id,
+                    q.marks,
+                    previewExam.question_marks,
+                    previewDraftMarks
+                  )
+                  const bankMarks = sanitizeExamQuestionMarks(q.marks, 1)
+                  const isEssay = q.type === 'essay'
+                  const isChanged = currentMarks !== bankMarks
+                  const qLesson = q.lesson || extractLessonFromTopic(q.topic)
+
+                  return (
+                    <div
+                      key={q.id}
+                      className={`rounded-2xl border p-4 transition ${
+                        isChanged
+                          ? 'border-emerald-300 bg-emerald-50/30 ring-1 ring-emerald-200/70'
+                          : 'border-slate-200 bg-white'
+                      }`}
+                    >
+                      {/* Top Bar: Badges + Per-Question Marks Input */}
+                      <div className="flex flex-wrap items-center justify-between gap-2 pb-2.5 border-b border-slate-100">
+                        <div className="flex flex-wrap items-center gap-1.5 text-[11px] font-bold">
+                          <span className="inline-flex min-w-7 h-6 px-2 items-center justify-center rounded-lg bg-[#153b68] text-white">
+                            {formatQuestionLabel(idx, previewLang)}
+                          </span>
+                          <span
+                            className={`rounded-md px-2 py-0.5 border ${
+                              isEssay
+                                ? 'bg-amber-50 text-amber-800 border-amber-200'
+                                : 'bg-blue-50 text-[#1d5ca8] border-blue-200'
+                            }`}
+                          >
+                            {isEssay ? 'سؤال مقالي' : 'اختيار من متعدد'}
+                          </span>
+                          {qLesson && (
+                            <span className="rounded-md bg-slate-100 px-2 py-0.5 text-slate-600">
+                              {qLesson}
+                            </span>
+                          )}
+                          {isChanged && (
+                            <span className="rounded-md bg-emerald-100 text-emerald-800 px-2 py-0.5">
+                              كانت في البنك: {bankMarks} ⟵ {currentMarks}
+                            </span>
+                          )}
+                        </div>
+
+                        {/* Interactive Marks Stepper */}
+                        <div className="flex items-center gap-1.5">
+                          <span className="text-[11px] font-bold text-slate-500">درجة السؤال:</span>
+                          <div className="flex items-center rounded-xl border border-slate-200 bg-slate-50 overflow-hidden">
+                            <button
+                              type="button"
+                              disabled={!teacherStatus.isActive || currentMarks <= 0.5}
+                              onClick={() => {
+                                const nextVal = Math.max(0.5, Math.round((currentMarks - 0.5) * 100) / 100)
+                                setPreviewDraftMarks((prev) => ({ ...prev, [q.id]: nextVal }))
+                              }}
+                              className="px-2.5 py-1 text-xs font-black text-slate-700 hover:bg-slate-200 disabled:opacity-30"
+                            >
+                              -
+                            </button>
+                            <input
+                              type="number"
+                              min="0.5"
+                              max="100"
+                              step="0.5"
+                              disabled={!teacherStatus.isActive}
+                              value={currentMarks}
+                              onChange={(e) => {
+                                const raw = Number(e.target.value)
+                                if (!Number.isFinite(raw) || raw <= 0) return
+                                setPreviewDraftMarks((prev) => ({
+                                  ...prev,
+                                  [q.id]: sanitizeExamQuestionMarks(raw, 1),
+                                }))
+                              }}
+                              className="w-14 bg-white py-1 text-center text-xs font-extrabold text-[#153b68] outline-hidden"
+                            />
+                            <button
+                              type="button"
+                              disabled={!teacherStatus.isActive}
+                              onClick={() => {
+                                const nextVal = Math.round((currentMarks + 0.5) * 100) / 100
+                                setPreviewDraftMarks((prev) => ({ ...prev, [q.id]: nextVal }))
+                              }}
+                              className="px-2.5 py-1 text-xs font-black text-slate-700 hover:bg-slate-200 disabled:opacity-30"
+                            >
+                              +
+                            </button>
+                          </div>
+                        </div>
+                      </div>
+
+                      {/* Question Content Preview (using Exam language & direction) */}
+                      <div dir={isPreviewEn ? 'ltr' : 'rtl'} className={`mt-3 ${isPreviewEn ? 'text-left' : 'text-right'}`}>
+                        <MathRenderer text={q.body} as="p" className="text-xs sm:text-sm font-bold text-slate-800 leading-relaxed" />
+
+                        {q.image_path && (
+                          <div className="mt-2.5 flex justify-center">
+                            {/* eslint-disable-next-line @next/next/no-img-element */}
+                            <img
+                              src={q.image_path}
+                              alt={isPreviewEn ? `Question ${idx + 1}` : `سؤال ${idx + 1}`}
+                              className="max-h-32 w-auto rounded-lg border border-slate-200 object-contain"
+                            />
+                          </div>
+                        )}
+
+                        {isEssay ? (
+                          q.model_answer ? (
+                            <div className="mt-2.5 rounded-xl border border-amber-200 bg-amber-50/50 p-2.5 text-xs text-slate-700">
+                              <span className="font-bold text-amber-900">
+                                {isPreviewEn ? 'Model Answer: ' : 'الإجابة النموذجية: '}
+                              </span>
+                              <MathRenderer text={q.model_answer} as="span" />
+                            </div>
+                          ) : null
+                        ) : (
+                          <div className="mt-2.5 grid grid-cols-1 sm:grid-cols-2 gap-1.5 text-xs">
+                            {(q.options || []).map((opt, oIdx) => {
+                              const isCorrect = q.correct?.includes(oIdx)
+                              return (
+                                <div
+                                  key={oIdx}
+                                  className={`flex items-center gap-2 rounded-lg border px-2.5 py-1.5 ${
+                                    isCorrect
+                                      ? 'border-emerald-300 bg-emerald-50 text-emerald-900 font-bold'
+                                      : 'border-slate-200 bg-slate-50/70 text-slate-700'
+                                  }`}
+                                >
+                                  <span className="grid size-5 shrink-0 place-items-center rounded-full border border-current text-[10px] font-bold">
+                                    {previewLetters[oIdx] || oIdx + 1}
+                                  </span>
+                                  <MathRenderer text={opt} as="span" className="min-w-0 flex-1" />
+                                  {isCorrect && <CheckCircle2 className="size-3.5 shrink-0 text-emerald-600" />}
+                                </div>
+                              )
+                            })}
+                          </div>
+                        )}
+                      </div>
+                    </div>
+                  )
+                })}
+              </div>
+
+              {/* Modal Footer */}
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 pt-3 border-t border-slate-100">
+                <p className="text-xs font-bold text-slate-600">
+                  {changedCount > 0
+                    ? `تم تعديل درجة ${changedCount} سؤال (سيتم التحديث في الاختبار وبنك الأسئلة)`
+                    : 'لم يتم تغيير الدرجات الافتراضية حتى الآن'}
+                </p>
+                <div className="flex items-center justify-end gap-2">
+                  <button
+                    type="button"
+                    disabled={savingPreviewMarks}
+                    onClick={() => {
+                      setPreviewModalOpen(false)
+                      setPreviewExam(null)
+                    }}
+                    className="rounded-xl border border-slate-200 px-4 py-2 text-xs font-bold text-slate-600 hover:bg-slate-50"
+                  >
+                    إغلاق
+                  </button>
+                  <button
+                    type="button"
+                    disabled={savingPreviewMarks || !teacherStatus.isActive}
+                    onClick={handleSavePreviewMarks}
+                    className="inline-flex items-center gap-1.5 rounded-xl bg-[#153b68] px-5 py-2 text-xs font-bold text-white shadow-xs hover:bg-[#1d5ca8] disabled:opacity-50"
+                  >
+                    {savingPreviewMarks ? (
+                      <>
+                        <Loader2 className="size-3.5 animate-spin" />
+                        <span>جاري الحفظ...</span>
+                      </>
+                    ) : (
+                      <>
+                        <Save className="size-3.5" />
+                        <span>{changedCount > 0 ? 'حفظ الدرجات في الاختبار وبنك الأسئلة' : 'حفظ وإغلاق'}</span>
+                      </>
+                    )}
+                  </button>
+                </div>
+              </div>
+            </div>
+          )
+        })()}
       </Modal>
     </div>
   )

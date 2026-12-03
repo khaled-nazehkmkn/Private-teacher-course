@@ -23,6 +23,13 @@ import {
   normalizeExamLanguage,
   toArabicIndicDigits,
 } from '../lib/exam-language.js'
+import {
+  sanitizeExamQuestionMarks,
+  resolveOrderedExamQuestions,
+  getEffectiveQuestionMarks,
+  computeTotalExamMarks,
+  groupMarkUpdatesByValue,
+} from '../lib/exam-marks.js'
 import fs from 'node:fs'
 
 let totalTests = 0
@@ -403,6 +410,49 @@ async function runTests() {
     assert(formatMarksBadge(3, 'ar') === '(٣ درجات)', 'Arabic 3 marks badge is (٣ درجات)')
     assert(formatMarksBadge(1, 'en') === '(1 mark)', 'English 1 mark badge is (1 mark)')
     assert(formatMarksBadge(3, 'en') === '(3 marks)', 'English 3 marks badge is (3 marks)')
+  }
+
+  // ----------------------------------------------------------------
+  // Test Suite 8: Exam Preview Ordering & Per-Question Marks Sync Helpers
+  // ----------------------------------------------------------------
+  console.log('\nTest Suite 8: Exam Preview Ordering & Per-Question Marks Sync Helpers')
+  {
+    const bank = [
+      { id: 'q1', marks: 1 },
+      { id: 'q2', marks: 2 },
+      { id: 'q3', marks: 3 },
+    ]
+
+    // Preserves randomized/custom exam question order (e.g. q3, q1, q2) and ignores missing/dup IDs
+    const ordered = resolveOrderedExamQuestions(['q3', 'q1', 'q3', 'missing', 'q2'], bank)
+    assert(
+      ordered.length === 3 && ordered[0].id === 'q3' && ordered[1].id === 'q1' && ordered[2].id === 'q2',
+      'Preserves exact exam question_ids order and ignores duplicates/missing'
+    )
+
+    // Effective marks fallback chain: draft -> exam override -> bank marks
+    assert(getEffectiveQuestionMarks('q1', 1, undefined, undefined) === 1, 'Falls back to bank marks')
+    assert(getEffectiveQuestionMarks('q1', 1, { q1: 2.5 }, undefined) === 2.5, 'Prefers exam override over bank')
+    assert(getEffectiveQuestionMarks('q1', 1, { q1: 2.5 }, { q1: 4 }) === 4, 'Prefers draft marks over override and bank')
+
+    // Total exam marks calculation with decimals
+    const total = computeTotalExamMarks(ordered, { q1: 1.5 }, { q3: 5 })
+    assert(total === 8.5, `Computes accurate total exam marks (5 + 1.5 + 2 = 8.5, got ${total})`)
+
+    // Sanitizes invalid or zero marks safely
+    assert(sanitizeExamQuestionMarks(0, 2) === 2, 'Zero marks falls back cleanly')
+    assert(sanitizeExamQuestionMarks(-5, 1) === 1, 'Negative marks falls back cleanly')
+    assert(sanitizeExamQuestionMarks(0.2, 1) === 0.5, 'Clamps positive marks to minimum 0.5')
+
+    // Groups updates by mark value for minimal DB calls
+    const grouped = groupMarkUpdatesByValue([
+      { question_id: 'q1', marks: 2 },
+      { question_id: 'q2', marks: 5 },
+      { question_id: 'q3', marks: 2 },
+    ])
+    assert(grouped.length === 2, 'Groups 3 updates into 2 mark-value batches')
+    const twoBatch = grouped.find((g) => g.marks === 2)
+    assert(twoBatch !== undefined && twoBatch.questionIds.length === 2, 'Groups q1 and q3 under marks=2')
   }
 
   console.log('\n====================================================')
